@@ -1,9 +1,10 @@
 use crate::{Rect, VncError};
 use tokio::io::{AsyncRead, AsyncReadExt};
 
-pub(crate) const MAX_PIXELS: usize = 8_294_400;
+/// 8K UHD, so that 5K and 6K displays fit.
+pub(crate) const MAX_PIXELS: usize = 7680 * 4320;
 pub(crate) const MAX_DIMENSION: u16 = 8192;
-pub(crate) const MAX_COMPRESSED: usize = 64 * 1024 * 1024;
+pub(crate) const MAX_COMPRESSED: usize = 160 * 1024 * 1024;
 pub(crate) const MAX_TEXT: usize = 1024 * 1024;
 pub(crate) const MAX_NAME: usize = 4096;
 

@@ -1,67 +1,286 @@
 use crate::{PixelFormat, Rect, VncError, VncEvent};
 use std::future::Future;
 use tokio::io::{AsyncRead, AsyncReadExt};
-use tracing::error;
 
-use super::{initialized_vec, zlib::ZlibReader};
+const TILE: usize = 64;
+const MAX_PALETTE: usize = 127;
+/// Rectangles compressed to more than this are decoded off the async threads.
+#[cfg(not(target_arch = "wasm32"))]
+const BLOCKING_FROM: usize = 16 * 1024;
+/// How much the inflated buffer grows at a time.
+const INFLATE_STEP: usize = 256 * 1024;
 
-fn read_run_length(reader: &mut ZlibReader, remaining: usize) -> Result<usize, VncError> {
-    let mut run_length_part;
-    let mut run_length = 1;
-    loop {
-        run_length_part = reader.read_u8()?;
-        run_length += run_length_part as usize;
-        if run_length > remaining {
-            return Err(VncError::InvalidImageData);
+/// How a pixel is stored in the stream and in the decoded image.
+#[derive(Clone, Copy)]
+struct Layout {
+    /// Bytes of a pixel in the image.
+    pixel: usize,
+    /// Bytes of a pixel in the stream (CPIXEL).
+    packed: usize,
+    /// Whether the byte left out of the stream is the first one.
+    pads_first: bool,
+}
+
+impl Layout {
+    fn new(format: &PixelFormat) -> Self {
+        let pixel = format.bits_per_pixel as usize / 8;
+        let whole = Self {
+            pixel,
+            packed: pixel,
+            pads_first: false,
+        };
+        if format.bits_per_pixel != 32 || format.true_color_flag == 0 || format.depth > 24 {
+            return whole;
         }
-        if 255 != run_length_part {
-            break;
+        let mask = ((format.red_max as u32) << format.red_shift)
+            | ((format.green_max as u32) << format.green_shift)
+            | ((format.blue_max as u32) << format.blue_shift);
+        let is_big_endian = format.big_endian_flag > 0;
+        let pads_first = if mask & 0x0000_00ff == 0 {
+            !is_big_endian
+        } else if mask & 0xff00_0000 == 0 {
+            is_big_endian
+        } else {
+            return whole;
+        };
+        Self {
+            pixel,
+            packed: 3,
+            pads_first,
         }
     }
-    Ok(run_length)
 }
 
-fn copy_true_color(
-    reader: &mut ZlibReader,
-    pixels: &mut Vec<u8>,
-    pad: bool,
-    compressed_bpp: usize,
-    bpp: usize,
+/// Reads the inflated bytes of one rectangle.
+struct Reader<'a>(&'a [u8]);
+
+impl<'a> Reader<'a> {
+    fn take(&mut self, length: usize) -> Result<&'a [u8], VncError> {
+        let (taken, left) = self
+            .0
+            .split_at_checked(length)
+            .ok_or(VncError::InvalidImageData)?;
+        self.0 = left;
+        Ok(taken)
+    }
+
+    fn byte(&mut self) -> Result<u8, VncError> {
+        let (first, left) = self.0.split_first().ok_or(VncError::InvalidImageData)?;
+        self.0 = left;
+        Ok(*first)
+    }
+
+    fn pixel<const N: usize>(&mut self, layout: Layout) -> Result<[u8; N], VncError> {
+        Ok(unpack(self.take(layout.packed)?, layout.pads_first))
+    }
+
+    fn run_length(&mut self, limit: usize) -> Result<usize, VncError> {
+        let mut length = 1;
+        loop {
+            let part = self.byte()?;
+            length += usize::from(part);
+            if length > limit {
+                return Err(VncError::InvalidImageData);
+            }
+            if part != 255 {
+                return Ok(length);
+            }
+        }
+    }
+}
+
+/// Fills the byte left out of the stream with 255.
+#[inline(always)]
+fn unpack<const N: usize>(packed: &[u8], pads_first: bool) -> [u8; N] {
+    let mut pixel = [255; N];
+    let start = usize::from(pads_first);
+    for (to, from) in pixel[start..].iter_mut().zip(packed) {
+        *to = *from;
+    }
+    pixel
+}
+
+/// Decodes one tile into `tile`, whose pixels are in reading order.
+fn decode_tile<const N: usize>(
+    reader: &mut Reader<'_>,
+    layout: Layout,
+    width: usize,
+    tile: &mut [[u8; N]],
 ) -> Result<(), VncError> {
-    let mut buf = [255; 4];
-    std::io::Read::read_exact(
-        reader,
-        &mut buf[pad as usize..pad as usize + compressed_bpp],
-    )?;
-    pixels.extend_from_slice(&buf[..bpp]);
+    let control = reader.byte()?;
+    let is_rle = control & 0x80 > 0;
+    let palette_size = usize::from(control & 0x7f);
+    if matches!((is_rle, palette_size), (false, 17..) | (true, 1)) {
+        tracing::error!("ZRLE subencoding error {control}");
+        return Err(VncError::InvalidImageData);
+    }
+    let mut palette = [[255; N]; MAX_PALETTE];
+    for color in &mut palette[..palette_size] {
+        *color = reader.pixel(layout)?;
+    }
+    let palette = &palette[..palette_size];
+    let color = |index: usize| palette.get(index).ok_or(VncError::InvalidImageData);
+    match (is_rle, palette_size) {
+        (false, 0) => {
+            let packed = reader.take(tile.len() * layout.packed)?;
+            if (N, layout.packed, layout.pads_first) == (4, 3, false) {
+                // The usual format: constant sizes let the compiler use wide moves.
+                for (to, from) in tile.iter_mut().zip(packed.as_chunks::<3>().0) {
+                    *to = unpack(from, false);
+                }
+            } else {
+                for (to, from) in tile.iter_mut().zip(packed.chunks_exact(layout.packed)) {
+                    *to = unpack(from, layout.pads_first);
+                }
+            }
+        }
+        (false, 1) => tile.fill(palette[0]),
+        (false, _) => {
+            let bits = match palette_size {
+                2 => 1,
+                3..=4 => 2,
+                _ => 4,
+            };
+            let mask = (1 << bits) - 1;
+            for row in tile.chunks_exact_mut(width) {
+                // Every row starts at a new byte.
+                let packed = reader.take((width * bits).div_ceil(8))?;
+                for (pixels, byte) in row.chunks_mut(8 / bits).zip(packed) {
+                    let mut shift = 8;
+                    for pixel in pixels {
+                        shift -= bits;
+                        *pixel = *color(usize::from(byte >> shift) & mask)?;
+                    }
+                }
+            }
+        }
+        (true, 0) => {
+            let mut left = tile;
+            while !left.is_empty() {
+                let pixel = reader.pixel(layout)?;
+                let length = reader.run_length(left.len())?;
+                let (run, rest) = left.split_at_mut(length);
+                run.fill(pixel);
+                left = rest;
+            }
+        }
+        (true, _) => {
+            let mut left = tile;
+            while !left.is_empty() {
+                let control = reader.byte()?;
+                let pixel = *color(usize::from(control & 0x7f))?;
+                let length = if control & 0x80 > 0 {
+                    reader.run_length(left.len())?
+                } else {
+                    1
+                };
+                let (run, rest) = left.split_at_mut(length);
+                run.fill(pixel);
+                left = rest;
+            }
+        }
+    }
     Ok(())
 }
 
-fn copy_indexed(
-    palette: &[u8],
-    pixels: &mut Vec<u8>,
-    bpp: usize,
-    index: u8,
-) -> Result<(), VncError> {
-    let start = index as usize * bpp;
-    let pixel = palette
-        .get(start..start + bpp)
-        .ok_or(VncError::InvalidImageData)?;
-    pixels.extend_from_slice(pixel);
-    Ok(())
+fn decode_tiles<const N: usize>(
+    inflated: &[u8],
+    layout: Layout,
+    (width, height): (usize, usize),
+) -> Result<Vec<u8>, VncError> {
+    let mut image = super::initialized_vec(width * height * N);
+    let mut reader = Reader(inflated);
+    let mut tile = [[0; N]; TILE * TILE];
+    for band in image.chunks_mut(width * TILE * N) {
+        let rows = band.len() / (width * N);
+        for x in (0..width).step_by(TILE) {
+            let columns = TILE.min(width - x);
+            let tile = &mut tile[..columns * rows];
+            decode_tile(&mut reader, layout, columns, tile)?;
+            for (line, row) in band
+                .chunks_exact_mut(width * N)
+                .zip(tile.chunks_exact(columns))
+            {
+                line[x * N..(x + columns) * N].copy_from_slice(row.as_flattened());
+            }
+        }
+    }
+    Ok(image)
+}
+
+/// The zlib stream runs through all rectangles of a connection.
+struct Inflater {
+    zlib: flate2::Decompress,
+    /// Reused between rectangles.
+    inflated: Vec<u8>,
+}
+
+impl Inflater {
+    fn inflate(&mut self, mut input: &[u8], limit: usize) -> Result<(), VncError> {
+        self.inflated.clear();
+        loop {
+            if self.inflated.len() == self.inflated.capacity() {
+                if self.inflated.len() > limit {
+                    return Err(VncError::InvalidImageData);
+                }
+                self.inflated.reserve(INFLATE_STEP);
+            }
+            let (read, written) = (self.zlib.total_in(), self.inflated.len());
+            let status = self
+                .zlib
+                .decompress_vec(input, &mut self.inflated, flate2::FlushDecompress::None)
+                .map_err(|_| VncError::InvalidImageData)?;
+            let read = (self.zlib.total_in() - read) as usize;
+            input = input.get(read..).ok_or(VncError::InvalidImageData)?;
+            if status == flate2::Status::StreamEnd {
+                return Err(VncError::InvalidImageData);
+            }
+            let has_room = self.inflated.len() < self.inflated.capacity();
+            if has_room && input.is_empty() {
+                return Ok(());
+            }
+            if has_room && read == 0 && self.inflated.len() == written {
+                return Err(VncError::InvalidImageData);
+            }
+        }
+    }
+
+    fn decode(
+        &mut self,
+        input: &[u8],
+        layout: Layout,
+        (width, height): (usize, usize),
+    ) -> Result<Vec<u8>, VncError> {
+        let tiles = width.div_ceil(TILE) * height.div_ceil(TILE);
+        // The longest valid data: runs of one pixel, and a full palette in every tile.
+        let limit =
+            width * height * (layout.packed + 1) + tiles * (1 + MAX_PALETTE * layout.packed);
+        self.inflate(input, limit)?;
+        match layout.pixel {
+            1 => decode_tiles::<1>(&self.inflated, layout, (width, height)),
+            2 => decode_tiles::<2>(&self.inflated, layout, (width, height)),
+            4 => decode_tiles::<4>(&self.inflated, layout, (width, height)),
+            _ => Err(VncError::InvalidImageData),
+        }
+    }
 }
 
 pub struct Decoder {
-    decompressor: Option<flate2::Decompress>,
+    /// Gone once the stream is broken.
+    inflater: Option<Inflater>,
 }
 
 impl Decoder {
     pub fn new() -> Self {
         Self {
-            decompressor: Some(flate2::Decompress::new(true)),
+            inflater: Some(Inflater {
+                zlib: flate2::Decompress::new(true),
+                inflated: Vec::new(),
+            }),
         }
     }
 
+    /// Decodes a rectangle and reports it as one image.
     pub async fn decode<S, F, Fut>(
         &mut self,
         format: &PixelFormat,
@@ -76,186 +295,33 @@ impl Decoder {
     {
         crate::limits::dimensions(rect.width, rect.height)?;
         format.validate()?;
-        let data_len = input.read_u32().await? as usize;
-        if data_len > crate::limits::MAX_COMPRESSED {
+        let length = input.read_u32().await? as usize;
+        if length > crate::limits::MAX_COMPRESSED {
             return Err(VncError::InvalidImageData);
         }
-        let mut zlib_data = initialized_vec(data_len);
-        input.read_exact(&mut zlib_data).await?;
-        let decompressor = self.decompressor.take().ok_or(VncError::InvalidImageData)?;
-        let mut reader = ZlibReader::new(decompressor, &zlib_data);
+        let mut data = super::initialized_vec(length);
+        input.read_exact(&mut data).await?;
 
-        let bpp = format.bits_per_pixel as usize / 8;
-        let pixel_mask = if format.true_color_flag != 0 {
-            ((format.red_max as u32) << format.red_shift)
-                | ((format.green_max as u32) << format.green_shift)
-                | ((format.blue_max as u32) << format.blue_shift)
-        } else {
-            0
+        let layout = Layout::new(format);
+        let size = (usize::from(rect.width), usize::from(rect.height));
+        let mut inflater = self.inflater.take().ok_or(VncError::InvalidImageData)?;
+        let decode = move || {
+            let image = inflater.decode(&data, layout, size);
+            (image, inflater)
         };
-
-        let (compressed_bpp, alpha_at_first) =
-            if format.bits_per_pixel == 32 && format.true_color_flag > 0 && format.depth <= 24 {
-                if pixel_mask & 0x000000ff == 0 {
-                    // rgb at the most significant bits
-                    // if format.big_endian_flag is set
-                    // then decompressed data is excepted to be [rgb.0, rgb.1, rgb.2, alpha]
-                    // otherwise the decompressed data should be [alpha, rgb.0, rgb.1, rgb.2]
-                    (3, format.big_endian_flag == 0)
-                } else if pixel_mask & 0xff000000 == 0 {
-                    // rgb at the least significant bits
-                    // if format.big_endian_flag is set
-                    // then decompressed data should be [alpha, rgb.0, rgb.1, rgb.2]
-                    // otherwise the decompressed data should be [rgb.0, rgb.1, rgb.2, alpha]
-                    (3, format.big_endian_flag > 0)
-                } else {
-                    (4, false)
-                }
-            } else {
-                (bpp, false)
-            };
-        let mut palette = Vec::with_capacity(128 * bpp);
-
-        let mut y = 0;
-        while y < rect.height {
-            let height = if y + 64 > rect.height {
-                rect.height - y
-            } else {
-                64
-            };
-            let mut x = 0;
-            while x < rect.width {
-                let width = if x + 64 > rect.width {
-                    rect.width - x
-                } else {
-                    64
-                };
-                let pixel_count = height as usize * width as usize;
-
-                let control = reader.read_u8()?;
-                let is_rle = control & 0x80 > 0;
-                let palette_size = control & 0x7f;
-                palette.clear();
-
-                for _ in 0..palette_size {
-                    copy_true_color(
-                        &mut reader,
-                        &mut palette,
-                        alpha_at_first,
-                        compressed_bpp,
-                        bpp,
-                    )?
-                }
-
-                let mut pixels = Vec::with_capacity(pixel_count * bpp);
-                match (is_rle, palette_size) {
-                    (false, 0) => {
-                        // True Color pixels
-                        for _ in 0..pixel_count {
-                            copy_true_color(
-                                &mut reader,
-                                &mut pixels,
-                                alpha_at_first,
-                                compressed_bpp,
-                                bpp,
-                            )?
-                        }
-                    }
-                    (false, 1) => {
-                        // Color fill
-                        for _ in 0..pixel_count {
-                            copy_indexed(&palette, &mut pixels, bpp, 0)?
-                        }
-                    }
-                    (false, 2..=16) => {
-                        // Indexed pixels
-                        let bits_per_index = match palette_size {
-                            2 => 1,
-                            3..=4 => 2,
-                            5..=16 => 4,
-                            _ => unreachable!(),
-                        };
-                        let mut encoded = reader.read_u8()?;
-                        let mask = (1 << bits_per_index) - 1;
-
-                        for y in 0..height {
-                            let mut shift = 8 - bits_per_index;
-                            for _ in 0..width {
-                                if shift < 0 {
-                                    shift = 8 - bits_per_index;
-                                    encoded = reader.read_u8()?;
-                                }
-                                let idx = (encoded >> shift) & mask;
-
-                                copy_indexed(&palette, &mut pixels, bpp, idx)?;
-                                shift -= bits_per_index;
-                            }
-                            if shift < 8 - bits_per_index && y < height - 1 {
-                                encoded = reader.read_u8()?;
-                            }
-                        }
-                    }
-                    (true, 0) => {
-                        // True Color RLE
-                        let mut count = 0;
-                        let mut pixel = Vec::new();
-                        while count < pixel_count {
-                            pixel.clear();
-                            copy_true_color(
-                                &mut reader,
-                                &mut pixel,
-                                alpha_at_first,
-                                compressed_bpp,
-                                bpp,
-                            )?;
-                            let run_length = read_run_length(&mut reader, pixel_count - count)?;
-                            for _ in 0..run_length {
-                                pixels.extend(&pixel)
-                            }
-                            count += run_length;
-                        }
-                    }
-                    (true, 2..=127) => {
-                        // Indexed RLE
-                        let mut count = 0;
-                        while count < pixel_count {
-                            let control = reader.read_u8()?;
-                            let longer_than_one = control & 0x80 > 0;
-                            let index = control & 0x7f;
-                            let run_length = if longer_than_one {
-                                read_run_length(&mut reader, pixel_count - count)?
-                            } else {
-                                1
-                            };
-                            for _ in 0..run_length {
-                                copy_indexed(&palette, &mut pixels, bpp, index)?;
-                            }
-                            count += run_length;
-                        }
-                    }
-                    (x, y) => {
-                        error!("ZRLE subencoding error {:?}", (x, y));
-                        return Err(VncError::InvalidImageData);
-                    }
-                }
-                output_func(VncEvent::RawImage(
-                    Rect {
-                        x: rect.x + x,
-                        y: rect.y + y,
-                        width,
-                        height,
-                    },
-                    pixels,
-                ))
-                .await?;
-                x += width;
-            }
-            y += height;
-        }
-
-        self.decompressor = Some(reader.into_inner()?);
-
-        Ok(())
+        #[cfg(not(target_arch = "wasm32"))]
+        let (image, inflater) = if length > BLOCKING_FROM {
+            tokio::task::spawn_blocking(decode)
+                .await
+                .map_err(|_| VncError::InvalidImageData)?
+        } else {
+            decode()
+        };
+        #[cfg(target_arch = "wasm32")]
+        let (image, inflater) = decode();
+        let image = image?;
+        self.inflater = Some(inflater);
+        output_func(VncEvent::RawImage(*rect, image)).await
     }
 }
 
