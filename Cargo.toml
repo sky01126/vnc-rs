@@ -11,7 +11,8 @@ authors = [
 ]
 license = "MIT OR Apache-2.0"
 readme = "README.md"
-repository = "https://github.com/HsuJv/vnc-rs"
+repository = "https://github.com/sky01126/vnc-rs"
+publish = false
 homepage = "https://github.com/HsuJv/vnc-rs"
 documentation = "https://docs.rs/vnc-rs"
 description = "An async implementation of VNC client side protocol"

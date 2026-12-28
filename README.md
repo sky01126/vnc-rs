@@ -1,4 +1,13 @@
-# vnc-rs
+# vnc-rs (fork)
+
+A fork of [HsuJv/vnc-rs](https://github.com/HsuJv/vnc-rs), started from the 0.6.1 release on crates.io (MIT OR Apache-2.0). Later upstream code has a different license and is not included. This fork is not published on crates.io.
+
+Changes from 0.6.1:
+
+- ZRLE rectangles are inflated at once with the `zlib-rs` backend, decoded off the async threads, and reported as one image
+- Displays up to 8K UHD (7680x4320) are accepted
+
+The rest of this file is the original README.
 
 [![Build](https://github.com/HsuJv/vnc-rs/actions/workflows/build.yml/badge.svg?branch=main)](https://github.com/HsuJv/vnc-rs/actions/workflows/build.yml)
 [![API Docs](https://docs.rs/vnc-rs/badge.svg)](https://docs.rs/vnc-rs/latest/vnc)
